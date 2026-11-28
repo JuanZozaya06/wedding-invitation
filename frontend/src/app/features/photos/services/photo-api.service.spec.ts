@@ -1,4 +1,4 @@
-import { TestBed } from '@angular/core/testing';
+import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { CommercialApiService } from '../../../core/http/commercial-api.service';
 import { PhotoApiService } from './photo-api.service';
 
@@ -10,6 +10,26 @@ describe('PhotoApiService', () => {
     commercial = TestBed.inject(CommercialApiService);
     service = TestBed.inject(PhotoApiService);
   });
+
+  it('resumes server processing after its lease expired during a restart', fakeAsync(() => {
+    let checks = 0;
+    const requests = spyOn<any>(service, 'uploadRequest').and.callFake(async (path: string) => {
+      if (path.endsWith('/upload')) return { state: 'processing', offset: 8 };
+      if (path.endsWith('/status')) return { state: ++checks === 1 ? 'receiving' : 'ready', offset: 8 };
+      return { state: 'processing', offset: 8 };
+    });
+    const progress = jasmine.createSpy();
+    let finished = false;
+    service.upload({ id: 'batch', token: 'limited-bearer' }, 'clip',
+      new File(['12345678'], 'clip.mp4'), progress).then(() => finished = true);
+    flushMicrotasks();
+    tick(4000);
+    expect(finished).toBeTrue();
+    expect(progress).toHaveBeenCalledWith(100);
+    expect(requests.calls.allArgs().map(args => String(args[0]).split('/').pop())).toEqual([
+      'upload', 'status', 'complete', 'status',
+    ]);
+  }));
 
   it('deletes only through the wedding admin endpoint with explicit confirmation', async () => {
     const request = spyOn(commercial, 'request').and.resolveTo();

@@ -526,7 +526,8 @@ describe('Navegación por funcionalidad', () => {
           expect(parseFloat(frame.contentWindow!.getComputedStyle(group).borderRadius)).toBeGreaterThan(0);
           expect(parseFloat(frame.contentWindow!.getComputedStyle(list).rowGap)).toBeGreaterThanOrEqual(8);
           expect(actions.querySelector('button')!.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
-          expect(frame.contentWindow!.getComputedStyle(badges).justifyContent).toBe('flex-start');
+          // Recent Chromium versions serialize this alignment as flow-start.
+          expect(['flex-start', 'flow-start']).toContain(frame.contentWindow!.getComputedStyle(badges).justifyContent);
           const buttons = Array.from(actions.children);
           const widths = buttons.map(button => button.getBoundingClientRect().width);
           expect(Math.max(...widths) - Math.min(...widths)).toBeLessThan(1);

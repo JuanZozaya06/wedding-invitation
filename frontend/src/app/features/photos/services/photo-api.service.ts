@@ -1,6 +1,7 @@
 import { Injectable, inject } from '@angular/core';
 import { CommercialApiService } from '../../../core/http/commercial-api.service';
 import { isVideo } from '../models/media';
+import { UploadFailure, retryAfter, retryUpload } from './upload-retry';
 
 type UploadState = {
   state: 'receiving' | 'processing' | 'ready' | 'error';
@@ -74,7 +75,7 @@ export class PhotoApiService {
     progress: (value: number) => void,
   ): Promise<void> {
     if (isVideo(file)) return this.uploadVideo(batch, id, file, progress);
-    return new Promise((resolve, reject) => {
+    return retryUpload(() => new Promise<void>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       const path = `/public/weddings/${encodeURIComponent(this.api.weddingCode)}/photo-batches/${encodeURIComponent(batch.id)}/photos/${encodeURIComponent(id)}/file`;
       xhr.open('POST', this.api.endpoint(path));
@@ -97,18 +98,18 @@ export class PhotoApiService {
         } catch {
           /* generic message */
         }
-        reject(new Error(message));
+        reject(new UploadFailure(message, xhr.status, retryAfter(xhr.getResponseHeader('Retry-After'))));
       };
       xhr.onerror = xhr.ontimeout = () =>
         reject(
-          new Error(
+          new UploadFailure(
             'La conexión se interrumpió. Reintenta los archivos pendientes.',
           ),
         );
       const form = new FormData();
       form.append('file', file);
       xhr.send(form);
-    });
+    }));
   }
 
   originalUrl(id: string, playback = false): string {
@@ -143,11 +144,11 @@ export class PhotoApiService {
     progress: (value: number) => void,
   ): Promise<void> {
     const base = `/public/weddings/${encodeURIComponent(this.api.weddingCode)}/photo-batches/${encodeURIComponent(batch.id)}/photos/${encodeURIComponent(id)}`;
-    const initialize = () =>
+    const initialize = () => retryUpload(() =>
       this.uploadRequest(base + '/upload', batch, 'POST', {
         file_name: file.name,
         size: file.size,
-      });
+      }));
     let current = await initialize();
     let retries = 0;
     while (
@@ -178,7 +179,9 @@ export class PhotoApiService {
         retries = 0;
         progress(Math.min(90, Math.round((current.offset / file.size) * 90)));
       } catch (error) {
-        if (++retries > 2) throw error;
+        if (++retries > 4 || (error instanceof UploadFailure && !error.retryable)) throw error;
+        if (error instanceof UploadFailure && error.status !== 0)
+          await new Promise(resolve => setTimeout(resolve, Math.max(error.retryAfterMs, 1000 * 2 ** retries)));
         current = await initialize();
       }
     }
@@ -186,13 +189,19 @@ export class PhotoApiService {
       progress(100);
       return;
     }
-    if (current.state !== 'processing')
-      current = await this.uploadRequest(base + '/complete', batch, 'POST');
-    const deadline = Date.now() + 30 * 60 * 1000;
-    while (current.state === 'processing' && Date.now() < deadline) {
+    const deadline = Date.now() + 60 * 60 * 1000;
+    let recoveries = 0;
+    while (current.state !== 'ready' && Date.now() < deadline) {
+      // A stale processing lease after an API restart becomes receiving; complete
+      // revalidates the saved file and safely reuses the same storage keys.
+      if (current.state !== 'processing') {
+        if (++recoveries > 5) break;
+        current = await retryUpload(() => this.uploadRequest(base + '/complete', batch, 'POST'));
+        if (current.state === 'ready') break;
+      }
       progress(95);
       await new Promise((resolve) => setTimeout(resolve, 2000));
-      current = await this.uploadRequest(base + '/status', batch);
+      current = await retryUpload(() => this.uploadRequest(base + '/status', batch));
     }
     if (current.state !== 'ready')
       throw new Error(
@@ -218,12 +227,13 @@ export class PhotoApiService {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    const data = await response.json();
+    const data = await response.json().catch(() => ({}));
     if (!response.ok)
-      throw new Error(
+      throw new UploadFailure(
         typeof data.detail === 'string'
           ? data.detail
-          : 'No pudimos subir el video. Intenta nuevamente.',
+          : 'No pudimos subir el video. Intenta nuevamente.', response.status,
+        retryAfter(response.headers.get('Retry-After')),
       );
     return data;
   }
@@ -234,7 +244,7 @@ export class PhotoApiService {
     chunk: Blob,
     progress: (loaded: number) => void,
   ): Promise<UploadState> {
-    return new Promise((resolve, reject) => {
+    return new Promise<UploadState>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', this.api.endpoint(path));
       xhr.withCredentials = false;
@@ -250,19 +260,20 @@ export class PhotoApiService {
           if (xhr.status >= 200 && xhr.status < 300) resolve(result);
           else
             reject(
-              new Error(
+              new UploadFailure(
                 typeof result.detail === 'string'
                   ? result.detail
-                  : 'No pudimos enviar esta parte del video.',
+                  : 'No pudimos enviar esta parte del video.', xhr.status,
+                retryAfter(xhr.getResponseHeader('Retry-After')),
               ),
             );
         } catch {
-          reject(new Error('No pudimos enviar esta parte del video.'));
+          reject(new UploadFailure('No pudimos enviar esta parte del video.', xhr.status));
         }
       };
       xhr.onerror = xhr.ontimeout = () =>
         reject(
-          new Error(
+          new UploadFailure(
             'Se interrumpió la conexión. Puedes reintentar desde la última parte recibida.',
           ),
         );
